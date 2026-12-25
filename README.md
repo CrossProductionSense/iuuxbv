@@ -1,0 +1,749 @@
+> 📡 **free trading signals — daily picks** · [open →](https://194-242-56-10.sslip.io/m/gh)
+
+# GARCH Volatility Forecasting & the Implied Volatility Surface
+
+**English** · **[Русский](README.ru.md)**
+
+[![tests](https://github.com/mvxddd/garch-vol-surface/actions/workflows/tests.yml/badge.svg)](https://github.com/mvxddd/garch-vol-surface/actions/workflows/tests.yml)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mvxddd/garch-vol-surface/blob/main/notebooks/garch_iv_surface_colab.ipynb)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+Use GARCH-family models to forecast realised volatility, construct an
+**arbitrage-free implied-volatility surface** from live option chains, and
+quantify the gap between the two — the volatility risk premium — along with the
+diagnostics you need to judge whether that gap is genuine.
+
+| From a live SPY run | |
+|---|---|
+| Quotes cleaned | **1,620** of 4,417 raw, across 12 expiries |
+| Smile fit | **0.04–0.35 vol points** from the market mid |
+| Arbitrage | **0** butterfly or calendar violations |
+| IV inversion | **50,000 contracts in 66 ms** |
+| Volatility risk premium | **+3.96 vol points**, Newey-West *t* = 7.5 |
+
+```bash
+git clone https://github.com/mvxddd/garch-vol-surface && cd garch-vol-surface
+pip install -r requirements.txt
+
+python scripts/run_pipeline.py --ticker SPY          # full study, ~2 minutes
+python scripts/run_pipeline.py --provider synthetic  # no network required
+streamlit run app.py                                 # interactive web interface
+pytest -q                                            # 156 tests, 86% coverage
+```
+
+Alternatively, [open the notebook in Colab](https://colab.research.google.com/github/mvxddd/garch-vol-surface/blob/main/notebooks/garch_iv_surface_colab.ipynb) — the first cell installs the single dependency
+Colab lacks and clones the package for you.
+
+<details>
+<summary>Other entry points</summary>
+
+```bash
+python scripts/run_pipeline.py --lang ru        # charts and CLI in Russian
+python scripts/run_pipeline.py --american       # American exercise (binomial)
+python scripts/run_pipeline.py --snapshot       # append to the history store
+python scripts/precompute.py --universe         # scheduled pass over a universe
+python scripts/build_dashboard.py --out outputs # figures → one HTML page
+ruff check .                                    # lint
+```
+</details>
+
+---
+
+## 1. Project Overview
+
+Two questions that are often studied in isolation, brought together at the end.
+
+**What will volatility be?** GARCH-family models are fitted by maximum
+likelihood to daily log returns, ranked by BIC, and — crucially — validated
+*out of sample* using a walk-forward procedure against realised volatility and
+against naive benchmarks that they must beat to justify their added complexity.
+
+**What is volatility being priced at?** A complete option chain across strikes
+and maturities is cleaned, inverted to implied volatility via Black-76 on
+put-call-parity forwards, and calibrated to a raw-SVI surface under explicit
+no-arbitrage constraints.
+
+**The gap is the trade.** ATM implied volatility minus the GARCH forecast,
+matched by horizon, gives the volatility risk premium. Where the surface
+disagrees *with itself* — total variance falling with maturity, a smile
+implying a negative density, or a tenor off the curve relative to its
+neighbours — you have the relative-value screen.
+
+What distinguishes this from a textbook exercise:
+- **Forwards from put-call parity**, not a guessed dividend yield. A 0.3% error
+  in the forward manufactures ~1 vol point of fake skew — larger than most of
+  the effects being measured. §12 shows this measured against Yahoo's own IVs.
+- **Arbitrage constraints are enforced, not just checked.** SVI is calibrated
+  subject to Durrleman's condition, so the fitted density cannot go negative.
+- **Out-of-sample by construction**, with Diebold-Mariano tests and Newey-West
+  standard errors, because overlapping forecast windows inflate naive t-stats
+  by roughly √h.
+- **The pipeline reports what it threw away.** A quote-quality funnel counts
+  every filter, so the surface's provenance is auditable.
+
+Beyond the single snapshot, four modules build on it: **position risk**
+(§10.6), a **daily surface history** with z-scores against a metric's own past
+(§10.7), a **premium backtest** with transaction costs (§10.8), and a
+**scheduled universe pass** for serving results rather than computing them on
+request (§15).
+
+## 2. Real-World Finance Use Case
+
+| Desk | How this machinery is used |
+|---|---|
+| **Options market making** | The surface *is* the pricing engine. Quotes are made off a calibrated smile, not off individual contracts, so every strike is consistent with its neighbours and the book cannot be picked off on a butterfly. |
+| **Volatility arbitrage** | The VRP is the core carry trade: sell options, delta-hedge, collect the premium. Sizing depends on whether today's premium is rich or cheap versus its own history. |
+| **Derivatives risk management** | Greeks are only meaningful against a smooth, arbitrage-free surface. Vega ladders, skew risk and calendar risk are all read off it. |
+| **Structured products** | Exotic pricing needs a full surface as the boundary condition for a local- or stochastic-volatility model. An arbitrageable surface produces a model that cannot be calibrated. |
+| **Portfolio hedging** | The 25-delta risk reversal is the direct price of crash protection; the term structure says whether to buy it short- or long-dated. |
+
+Two findings from the live run that show why the diagnostics matter:
+
+- **The historical premium is real.** VIX against subsequently realised
+  volatility, 1,906 overlapping observations: mean **+3.96 vol points**,
+  positive **84.7%** of days, Newey-West *t* = **7.5**. The worst single
+  observation is **−66 vol points** — the premium exists precisely because
+  sellers occasionally get destroyed.
+- **The current snapshot is the other way round.** 30-day implied 12.3% against
+  a GARCH forecast of 14.6%: a **negative** premium of −2.3 vol points. Realised
+  volatility had recently collapsed while the model was still mean-reverting
+  upward. A study reporting only the long-run average would have missed the
+  state the market is actually in.
+
+## 3. System Architecture
+
+```
+                    ┌──────────────────────────────────────────┐
+  yfinance ────┐    │              volsurface/                 │
+  Polygon  ────┼──► │  data/     providers · clean · synthetic │  ← retries,
+  synthetic ───┘    │      │                                   │    caching,
+                    │      ▼                                   │    quote funnel
+                    │  models/   black_scholes ── IV inversion │
+                    │            american ────── binomial tree │
+                    │            garch ───────── MLE, forecast │
+                    │            svi ─────────── smile fit     │
+                    │            surface ─────── (k,T) query   │
+                    │      │                                   │
+                    │      ▼                                   │
+                    │  analytics/ metrics · vrp · skew         │
+                    │  portfolio · history · backtest · batch  │
+                    │      │                                   │
+                    │      ▼                                   │
+                    │  i18n · viz/ (CVD-validated palette)     │
+                    │      │                                   │
+                    │      ▼                                   │
+                    │  pipeline.py  ── stage-isolated runner   │
+                    └──────────────────────────────────────────┘
+                           │                    │
+                    outputs/reports/*.csv   outputs/figures/*.png|html
+```
+
+**Layering rule:** each layer imports only from the ones above it. `analytics`
+never touches a data provider; `models` never knows what a provider is. That is
+why swapping Yahoo for a licensed vendor is one class and a registration
+(§15) rather than a rewrite.
+
+**Stage isolation.** Volatility modelling and surface construction are
+independent research questions that happen to share an underlying. If the
+option feed fails on a weekend, the GARCH half still runs and reports; the
+pipeline records a status per stage rather than dying. This is tested
+(`test_pipeline_survives_a_broken_option_feed`).
+
+## 4. Required APIs and Data Sources
+
+| Source | What it provides | Cost | Notes |
+|---|---|---|---|
+| **Yahoo Finance** (`yfinance`) | Daily OHLCV, full option chains, VIX/VXN/RVX history | Free | The default. Rate-limited, occasionally returns empty frames — hence retries and the cache. Research use only: see §15. |
+| **Polygon.io** | NBBO option quotes, reliable open interest, historical chains | Paid | The recommended upgrade. Set `POLYGON_API_KEY` and `--provider polygon`. The only real path to a *history* of surfaces. |
+| **Synthetic generator** (built in) | Returns with volatility clustering + an arbitrage-free SVI chain | Free | Not a toy: prices come from valid SVI parameters, so calibration is a genuine round-trip test. Makes every path runnable offline and in CI. |
+| **FRED / Treasury** (optional) | Risk-free curve | Free | Currently a flat rate; the parity forward absorbs most of the misspecification. |
+
+**Data-quality caveats worth knowing before trusting any output:**
+
+- Yahoo option quotes are snapshots and not perfectly simultaneous across
+  expiries. This matters less than it sounds: ~95% of contracts carry a live
+  two-sided market that the feed snapshots at fetch time. The 5% without one
+  are priced off their last trade, which can be days old, and those are
+  filtered on trade freshness.
+- Open interest updates once daily, before the open.
+- Listed equity options are **American**. Both models ship — European
+  (Black-76, the fast default) and American (a vectorised binomial tree,
+  `--american`). §10.5 gives the measured difference.
+
+## 5. Required Python Libraries
+
+| Library | Used for |
+|---|---|
+| `numpy`, `pandas` | Vectorised numerics; no per-quote Python loops in the hot paths |
+| `scipy` | `least_squares` for SVI calibration, `ndtr` for the normal CDF, splines |
+| `arch` | GARCH / EGARCH / GJR maximum-likelihood estimation and forecasting |
+| `statsmodels` | Ljung-Box and Engle ARCH-LM diagnostics |
+| `yfinance`, `requests` | Market data |
+| `matplotlib`, `plotly` | Static charts; the interactive 3-D surface |
+| `pyarrow` | Parquet cache and snapshot store |
+| `streamlit` *(optional)* | The web interface |
+| `pytest`, `ruff` *(dev)* | 156 tests at 86% coverage; lint |
+
+## 6. Folder / File Structure
+
+```
+garch-vol-surface/
+├── volsurface/
+│   ├── config.py               # every tunable, as typed dataclasses
+│   ├── i18n.py                 # en/ru string catalogue + t()
+│   ├── utils.py                # logging, retries, parquet cache, numerics
+│   ├── pipeline.py             # stage-isolated orchestration + PipelineResult
+│   ├── portfolio.py            # position risk, vega ladders, stress grids
+│   ├── history.py              # daily snapshot store + z-scores
+│   ├── backtest.py             # VRP harvesting with transaction costs
+│   ├── batch.py                # scheduled universe pass
+│   ├── data/
+│   │   ├── providers.py        # the vendor seam (yfinance / polygon / …)
+│   │   ├── prices.py           # OHLCV, returns, vol-index history
+│   │   ├── options.py          # chain retrieval, normalised to one schema
+│   │   ├── clean.py            # the funnel: filters → forwards → IV → features
+│   │   └── synthetic.py        # offline generator (GJR returns + SVI chain)
+│   ├── models/
+│   │   ├── black_scholes.py    # Black-76, Greeks, vectorised IV inversion
+│   │   ├── american.py         # binomial tree + American IV inversion
+│   │   ├── garch.py            # estimation, selection, walk-forward forecasts
+│   │   ├── svi.py              # raw-SVI calibration + arbitrage diagnostics
+│   │   └── surface.py          # slice assembly, (k,T) interpolation, queries
+│   ├── analytics/
+│   │   ├── metrics.py          # QLIKE, Mincer-Zarnowitz, Diebold-Mariano
+│   │   ├── vrp.py              # volatility risk premium, snapshot + history
+│   │   └── skew.py             # RR/BF/term structure + the anomaly screen
+│   └── viz/
+│       ├── theme.py            # CVD-validated palette, matplotlib + plotly
+│       └── plots.py            # 20 chart functions
+├── app.py                      # Streamlit web interface
+├── notebooks/
+│   ├── garch_iv_surface_colab.py     # source of truth (percent format)
+│   └── garch_iv_surface_colab.ipynb  # built artefact — open this in Colab
+├── scripts/
+│   ├── run_pipeline.py         # CLI
+│   ├── precompute.py           # universe pass for scheduled runs
+│   ├── build_dashboard.py      # figures + report → one HTML page
+│   ├── build_notebook.py       # .py → .ipynb
+│   ├── daily_snapshot.sh       # the scheduled job
+│   └── install_schedule.sh     # installs it as a launchd agent
+├── tests/                      # 156 tests
+└── outputs/
+    ├── figures/                # PNG + an interactive HTML surface
+    ├── history/                # daily snapshots (parquet)
+    └── reports/                # CSV tables + run_report.json
+```
+
+**Colab note.** The notebook is kept in `# %%` percent format and the `.ipynb`
+is generated from it. Scripts diff cleanly in git, can be linted, and can be
+executed head-to-tail in CI — none of which is true of a notebook JSON blob. CI
+fails if the two drift apart.
+
+## 7. Step-by-Step Build Guide
+
+Build in this order; each step is verifiable before the next depends on it.
+
+1. **Pricing core first** (`models/black_scholes.py`). Black-76 on forwards,
+   Greeks, and a vectorised implied-vol inverter. *Verify:* put-call parity to
+   1e-12, vega against a finite difference, and a price→IV→price round trip on
+   50,000 random contracts.
+2. **Synthetic data** (`data/synthetic.py`). Returns from a GJR-GARCH recursion
+   and a chain from *valid* SVI parameters. Do this before touching a real API —
+   it gives you ground truth and makes every later step debuggable offline.
+3. **Loaders + cleaning** (`data/`). Retries, caching, the quote funnel, parity
+   forwards, OTM selection, IV inversion. *Verify:* inverted IVs match the
+   synthetic ground truth to <0.05 vol points, and the recovered implied
+   dividend matches the generator's.
+4. **GARCH** (`models/garch.py`). Fit the suite, select on BIC, forecast a term
+   structure. *Verify:* persistence in (0.8, 1.0) and forecasts mean-reverting
+   toward the long-run level. **Watch out:** EGARCH's intercept lives in
+   *log*-variance — read it naively and you report a 0.00002% long-run vol.
+5. **Walk-forward validation.** Expanding window, refit monthly, filter forward
+   in between. *Verify:* the forward realised-vol target uses only returns
+   strictly after the decision date. This look-ahead bug is the single most
+   common way volatility studies produce fake skill.
+6. **SVI calibration** (`models/svi.py`). Multi-start bounded least squares with
+   no-arbitrage constraints as penalty terms. *Verify:* fit SVI to
+   SVI-generated data and recover the parameters (this recovers ρ = −0.700
+   against a true −0.70).
+7. **Surface assembly** (`models/surface.py`). Interpolate **total variance**
+   linearly in T. *Verify:* total variance non-decreasing in T at every
+   log-moneyness — the property that keeps the surface calendar-arb-free.
+8. **Analytics, then charts, then the pipeline.** Theme before charts;
+   per-stage error handling when wiring it together.
+
+### Four mistakes that cost the most time
+
+- **Interpolating implied vol across maturity instead of total variance.** It
+  looks fine and silently creates free calendar spreads between listed expiries.
+- **Using a robust loss that also squashes your constraint penalties.** An
+  early SVI fit used `soft_l1` over the combined residual vector; it quietly
+  returned arbitrageable smiles because the penalties were clipped along with
+  the outliers. Robustness and constraints need separate mechanisms.
+- **Treating a fixed strike band as a chain.** Real chains list strikes scaled
+  by σ√T. A fixed ±30% band asks for a two-week option 30% out of the money and
+  gets back a 250% "implied vol" no market maker ever quoted.
+- **Trusting a diagnostic you have not tested.** The calendar-arbitrage check
+  reported three violations a day on every SPY chain for weeks. They were in
+  the check, not the market — see §12.
+
+## 8. Data Collection Pipeline
+
+```
+load_prices ──► retry(3, exponential backoff) ──► parquet cache (12h TTL)
+                                                  │
+                                                  ├─ provider failure
+                                                  ▼
+                                          synthetic fallback (loud warning)
+```
+
+- **Expiry selection** is log-spaced across available tenors — dense at the
+  front where the term structure moves, sparse at the back — rather than taking
+  the first N and clustering on the front month.
+- **Caching** is keyed on a hash of the request parameters, 12-hour TTL for
+  chains. A cache read failure logs and refetches; a write failure never breaks
+  a run.
+- **`df.attrs['synthetic']`** propagates through the whole pipeline, so
+  simulated data can never be silently reported as market data. The snapshot
+  store refuses it outright: a fabricated row in a history is worse than a
+  missing day, because unlike a gap it never washes out of a z-score.
+
+## 9. Data Cleaning & Feature Engineering
+
+The funnel from the live SPY run:
+
+| Stage | Quotes | Kept |
+|---|---:|---:|
+| raw | 4,417 | 100% |
+| valid price & strike, de-duplicated | 4,417 | 100% |
+| bid ≥ 0.05 | 3,937 | 89.1% |
+| relative spread ≤ 35% | 3,937 | 89.1% |
+| open interest ≥ 10 or traded today | 3,739 | 84.7% |
+| moneyness K/F ∈ [0.70, 1.30] | 2,960 | 67.0% |
+| **OTM only** | 1,620 | 36.7% |
+| IV successfully inverted | 1,620 | 36.7% |
+
+**Why each filter exists**
+
+- *No zero bids.* A 0 × 0.05 market has a "mid" of 0.025 nobody will trade, and
+  it produces an implied vol that is pure fiction.
+- *OTM only.* ITM options carry identical volatility information but far more
+  intrinsic value, so the same dollar spread becomes a much larger error in vol.
+- *Vega identifiability.* The inverter returns NaN — never a guess — when vega
+  at the solution is below `1e-6·F`. There the price is flat in σ to within
+  double precision, so any vol in a wide band reprices the quote. This removes
+  the last ~0.4% of nonsense IVs in a 50,000-contract stress test.
+- *Trade freshness, but only where it matters.* A quote with a live two-sided
+  market is priced off bid/ask, so an old last trade says nothing about it. Only
+  the ~5% that fall back to the last trade need the check.
+
+**Engineered features**
+
+| Feature | Definition | Why |
+|---|---|---|
+| `forward` | put-call parity regression of C−P on K | absorbs dividends and funding without guessing `q` |
+| `k` | log(K/F) | the natural, maturity-comparable x-axis of a smile |
+| `total_variance` | IV²·T | the quantity that must be monotone in T |
+| `vega` | Black-76 | the calibration weight — fit what can be traded |
+| `iv_bid`, `iv_ask` | inverted bid and ask | the bid/ask **in vol points**: the only scale on which a "signal" can be judged tradeable |
+| `delta` | Black-76 | for 25Δ risk reversals and butterflies |
+
+## 10. Core Models / Algorithms
+
+### 10.1 Implied-volatility inversion
+
+Safeguarded Newton with a maintained bisection bracket, fully vectorised.
+Newton alone diverges in the wings where vega → 0; Brent alone is ~50× slower
+on a 5,000-quote chain. **50,000 inversions in 66 ms, median error 2e-14.**
+Prices outside the static no-arbitrage bounds are rejected up front.
+
+### 10.2 GARCH family
+
+$$\sigma_t^2 = \omega + (\alpha + \gamma \mathbb{1}_{r_{t-1}<0})r_{t-1}^2 + \beta\sigma_{t-1}^2$$
+
+Four specifications (Normal, Student-t, GJR-t, EGARCH-skew-t), selected on BIC.
+Fitted on returns scaled ×100 — MLE on decimal returns is badly conditioned and
+routinely stalls. Multi-step forecasts are analytic where available and
+simulated for EGARCH, which has no closed-form multi-step recursion.
+
+Horizon aggregation averages **variance**, not volatility, because an option
+prices off expected integrated variance to expiry.
+
+**Walk-forward validation.** Expanding window, MLE refit every 21 days,
+variance recursion filtered forward in between via `ARCHModel.fix` — how a desk
+actually runs it, and ~20× cheaper than refitting daily.
+
+### 10.3 Raw SVI
+
+$$w(k) = a + b\left[\rho(k-m) + \sqrt{(k-m)^2+\sigma^2}\right], \qquad w = \text{IV}^2 T$$
+
+Calibrated by multi-start bounded least squares with three constraints appended
+to the residual vector:
+
+1. minimum total variance $a + b\sigma\sqrt{1-\rho^2} \ge 0$
+2. Lee's wing bound $b(1+|\rho|) \le 4/T$
+3. Durrleman $g(k) \ge 0$ on a dense grid — equivalent to a non-negative
+   risk-neutral density
+
+with **penalty continuation** (escalate the weight until the constraints bind)
+and one IRLS re-weighting pass for outlier quotes. Round-trip test: fitting SVI
+to SVI-generated prices recovers ρ to 3 decimals and b to 4.
+
+### 10.4 Surface interpolation
+
+Linear in **total variance** against T between calibrated slices. The short end
+holds volatility constant; the long end holds forward variance constant.
+Verified monotone in T across the whole grid, which is what makes the
+interpolated surface calendar-arbitrage-free.
+
+### 10.5 American exercise
+
+Every listed equity option is American, and pricing one as European biases its
+implied volatility **upward** by the early-exercise value. A vectorised
+Cox-Ross-Rubinstein tree prices and inverts the American contract — the whole
+chain marches down the tree together in numpy, so 1,553 live SPY quotes invert
+in about a second instead of minutes.
+
+Mean IV shift on that chain, in vol points:
+
+| Days | Calls | Puts |
+|---:|---:|---:|
+| 28 | +0.01 | −0.05 |
+| 87 | +0.01 | −0.16 |
+| 196 | +0.01 | −0.21 |
+| 378 | +0.01 | **−0.64** |
+
+Textbook, and the check that the implementation is right: **calls barely move**
+(with a dividend yield below the risk-free rate, exercising a call early is
+worth nothing), while the put shift grows monotonically with maturity and
+reaches 1.7 vol points on the worst contract. Of 1,553 quotes, 305 puts shift
+by more than 0.1 vol point and **zero calls do**.
+
+European stays the default — ~40× faster, and the bias is negligible inside
+three months where the liquidity is. `--american` opts in, and every quote then
+carries an `early_exercise_premium` column. One honest limit: inside about three
+weeks the early-exercise value is smaller than the tree's own discretisation
+error, so the difference there is numerical noise. `convergence_check()`
+measures that error for your parameters instead of asking you to trust a step
+count.
+
+### 10.6 Position risk
+
+Feed it positions (or a CSV) and it prices them on the calibrated surface,
+aggregates the Greeks, breaks vega down by tenor and by strike, and runs a
+spot/vol stress grid:
+
+```python
+from volsurface import portfolio as PF
+report = PF.risk_report(PF.Portfolio.from_csv("book.csv"), surface)
+```
+
+The stress grid is the point: a delta/vega summary cannot show gamma or vanna,
+and a short strangle looks harmless in a Greeks table right up until it isn't.
+How the smile moves with spot is an explicit choice — **sticky moneyness**
+(default, right for index options) or **sticky strike** — because the two give
+materially different P&L on a large move.
+
+### 10.7 Surface history
+
+`--snapshot` stores the day's surface on a fixed tenor grid (7/30/60/90/180/365
+days, so numbers stay comparable as listed expiries roll). Once enough days
+accumulate, every metric is z-scored against **its own past**, and those
+historical extremes join the cross-sectional screen in one ranked list. Below 30
+snapshots it reports nothing rather than a meaningless z-score.
+
+`scripts/install_schedule.sh` installs the daily job as a launchd agent, and
+`--status` reports the last exit code and how stale the newest snapshot is —
+because a scheduled job that fails silently is the failure mode that actually
+happens.
+
+### 10.8 Backtest
+
+A delta-hedged straddle harvesting the premium, with explicit transaction costs.
+On live SPY since 2015 (139 non-overlapping 21-day trades, 10k vega, 1 vol point
+round-trip cost):
+
+| Strategy | Sharpe | Hit rate | Max drawdown |
+|---|---:|---:|---:|
+| Always short vol | 0.47 | 78% | −976k |
+| Always long vol | −1.29 | 15% | −4.37M |
+| Short only when VRP is rich (z > 0.5) | **1.55** | 83% | **−155k** |
+
+The always-short curve is the classic short-vol shape: a steady grind up and a
+cliff in February 2020, where a single trade lost 15 average wins. Timing on the
+premium roughly triples the Sharpe and cuts the drawdown by 84% — the result
+that makes the VRP study worth doing.
+
+**Deliberately not implemented:** backtesting individual strikes against today's
+chain. There is no history of option prices in the free data, so such a
+"backtest" would re-price the past with today's surface — a look-ahead that
+guarantees a beautiful equity curve. `signal_backtest` replays real snapshot
+history instead, and refuses to run on a store younger than 60 days.
+
+## 11. Visualisations & Dashboard Components
+
+20 chart functions on one palette that was run through a colour-vision-deficiency
+validator rather than chosen by eye — categorical hues clear the adjacent-pair
+CVD and normal-vision floors in both light and dark modes, and the tenor ramp is
+single-hue with visible lightness steps so it survives greyscale printing.
+
+| Figure | Form | What it answers |
+|---|---|---|
+| `iv_surface_3d.html` | interactive plotly surface | the headline object; drag to rotate, hover for values |
+| `iv_surface_heatmap.png` | heatmap + contours | the same surface, but you can *read numbers off it* |
+| `smile_grid.png` | small multiples | does the fit go through the quotes, expiry by expiry? |
+| `smile_overlay.png` | ordinal ramp, ≤5 tenors | how the smile flattens with maturity |
+| `risk_neutral_density.png` | line | is the density non-negative? (the fastest arbitrage check) |
+| `fit_residuals.png` | diverging scatter + spread band | are residuals smaller than the cost of crossing? |
+| `term_structure.png` | 3 series, one axis | implied vs forward vs GARCH — the VRP is the shaded band |
+| `skew_term.png` | 2 stacked panels | risk reversal, butterfly, ATM skew decay |
+| `conditional_vol.png` | 2 stacked panels | volatility clustering and the model's read of it |
+| `forecast_vs_realized.png` | small multiples by horizon | out-of-sample honesty |
+| `model_scorecard.png` | ranked bars, gap-to-best | which model wins, and by how much |
+| `vrp_term.png` · `vrp_history.png` | diverging bars · stacked panels | premium by horizon; is it persistent? |
+| `vega_ladder.png` · `stress_grid.png` | diverging bars · P&L heatmap | where the book's vol risk sits; gamma and vanna |
+| `equity_curve.png` · `trade_distribution.png` | stacked panels · histogram | backtest performance and its left tail |
+| `quote_funnel.png` · `anomalies.png` | horizontal bars | data provenance; the screen output |
+
+Three rules applied throughout: **never a dual axis** (two measures of different
+scale become two panels); **ordered things get an ordered ramp, identities get
+categorical hues**; **a legend plus direct labels on every multi-series chart**,
+so colour is never the only channel carrying meaning.
+
+The surface plots **veil the region outside the quoted strike range at each
+tenor**. A two-week option is not listed 30% out of the money, and colouring
+that corner like fitted data is the most misleading thing a surface plot can do.
+
+**Interface language.** Charts and terminal output are translated with `--lang`
+(`en` by default, `ru` available), or `cfg.language`. Only what a person reads
+is translated: axis labels, chart titles, the CLI summary. CSV column names, log
+messages and exception text stay English — those are data and developer
+surfaces, and a script reading `vrp_vol_points` must not break because someone
+changed the display language. For the same reason the VRP verdict travels as a
+stable code (`rich` / `cheap` / `in_line` / `na`) and becomes prose only at
+display time. Adding a language is one dict in `volsurface/i18n.py`; the tests
+then enforce full key coverage and matching placeholders.
+
+## 12. Performance Metrics
+
+### Volatility forecasting
+
+| Metric | What it catches |
+|---|---|
+| **QLIKE** = mean[log σ²_f + RV²/σ²_f] | The ranking loss. Robust to noise in the RV proxy and punishes *under*-forecasting far harder — the correct asymmetry for anyone short options. |
+| **Mincer-Zarnowitz** RV = α + β·F | β < 1 is the classic "GARCH over-reacts" finding. Reported with a t-test of β = 1. |
+| **RMSE / MAE** | Interpretable in vol points, but dominated by the few explosive days. |
+| **Diebold-Mariano** | Whether a ranking difference is real. Newey-West long-run variance (h−1 Bartlett lags) plus the Harvey small-sample correction. |
+| **Benchmarks** | 21-day historical vol and RiskMetrics EWMA(0.94). A GARCH that cannot beat EWMA has not earned its complexity. |
+
+Live SPY, 1-day horizon: every GARCH specification beats both benchmarks on
+QLIKE, and the Diebold-Mariano tests confirm the margin over EWMA is
+significant at 5%. R² against realised volatility runs 5–20% — normal, and not
+a failure: realised vol over a short window is dominated by noise.
+
+### Surface calibration
+
+| Metric | Live SPY result |
+|---|---|
+| Per-expiry fit RMSE | 0.04 – 0.35 vol points |
+| Per-expiry bias | ≤ 0.08 vol points, no systematic sign |
+| Butterfly-arbitrage-free slices | 12 / 12 |
+| Calendar violations | 0 |
+| Quotes surviving the funnel | 1,620 / 4,417 |
+| Model IV inside the market's bid/ask | 13 – 45% by expiry |
+
+That last row looks like a failure and is not. SPY options are often quoted a
+**penny wide**, which at these premiums is a fraction of a vol point — tighter
+than the 0.04–0.35 vol-point residual of a five-parameter smile fitted across
+100+ strikes. The benchmark is harder than "inside the spread" on the tightest
+listed market in the world. On the synthetic control, with realistic
+retail-width spreads, the same code puts **100%** of model vols inside the
+bid/ask. The honest reading: the fit is excellent in absolute terms and still
+not tight enough to trade a single SPY strike against the smile without a real
+transaction-cost model — which is exactly why the screen measures residuals in
+units of the quote's own half-spread rather than in vol points.
+
+### Validated against the market's own numbers
+
+Yahoo publishes its own implied vols alongside the quotes. At the money, 20–41
+days out, those disagree with themselves:
+
+| | Puts | Calls | Gap |
+|---|---:|---:|---:|
+| Yahoo's own IVs | 38.83% | 41.72% | **2.89 vol points** |
+| This pipeline | 40.59% | 40.89% | **0.31 vol points** |
+
+A put and a call at the same strike and expiry imply the *same* volatility by
+put-call parity. A 2.9-point gap is not a market fact, it is a misspecified
+forward — usually a guessed dividend yield. Taking the forward from the parity
+regression removes 90% of it. This is §1's "0.3% forward error becomes a vol
+point of fake skew" argument, measured on a live chain rather than asserted.
+
+Single names were run for the same reason: TSLA and NVDA both calibrated end to
+end, no calendar arbitrage, no butterfly violations, on 459 and 355 clean quotes
+against SPY's 1,756. One caveat they exposed: TSLA's GARCH persistence comes out
+at 0.9945 — a 126-trading-day shock half-life — so its long-run volatility level
+is fragile even though the forecast tracks realised vol well.
+
+### When the screen was wrong about itself
+
+For weeks this project reported three calendar-arbitrage violations on every SPY
+chain and listed non-simultaneous quotes as its biggest weakness. Both were
+wrong, and the way that came apart is worth recording.
+
+The suspected cause was stale quotes, so the first fix captured the
+`lastTradeDate` the feed already sends and filtered on it. Worth having, beside
+the point: of 3,196 contracts 3,025 have a live two-sided market priced off
+bid/ask, and the liquidity filters had already removed nearly all of the rest.
+The filter dropped **one** quote and changed nothing.
+
+The actual cause was the test. `check_calendar_arbitrage` compared total
+variance on a fixed grid out to k = +0.25 regardless of where each expiry's
+quotes ended — comparing two SVI *extrapolations* past the last listed strike.
+All three violations sat there, beyond any data. The check now runs only where
+both expiries have quotes; SPY, TSLA and NVDA all come back clean.
+
+A screen that cries arbitrage three times a day on every chain trains its reader
+to ignore it, which is worse than not having one.
+
+### Volatility risk premium
+
+Newey-West corrected, since overlapping 21-day windows inflate a naive t-stat by
+roughly √21: mean **+3.96 vol points**, positive **84.7%** of days, *t* = **7.5**
+over 1,906 observations.
+
+## 13. Final Deliverables
+
+- **`volsurface/`** — a layered, tested Python package (~7,600 lines) with
+  production error handling and a synthetic fallback that makes every path
+  runnable offline.
+- **A Colab notebook** — 40 cells, executes head-to-tail in ~2 minutes,
+  narrated so each modelling decision is explained where it is made.
+- **A CLI and a universe runner** — meaningful exit codes, resumable passes.
+- **A Streamlit interface** — seven tabs, both languages, nothing computed until
+  the button is pressed.
+- **20 chart functions**, including an interactive 3-D surface, and a one-page
+  HTML dashboard assembled from a completed run.
+- **CSV tables + a JSON run report** capturing config, per-stage status and
+  headline results — so any figure traces back to the run that made it.
+- **156 tests at 86% coverage**, plus lint, run on Python 3.10/3.11/3.12 in CI.
+
+## 14. Resume Description
+
+> **Volatility Forecasting & Implied Volatility Surface Engine** — Python
+> (numpy/scipy/arch/pandas/plotly)
+>
+> Built an institutional-grade volatility research engine spanning statistical
+> forecasting and derivatives pricing. Fitted and compared four GARCH-family
+> specifications (GARCH, GJR, EGARCH, Student-t/skew-t) by maximum likelihood
+> and validated them out-of-sample with a walk-forward procedure, ranking on
+> QLIKE with Diebold-Mariano tests and Newey-West standard errors; all beat
+> RiskMetrics EWMA and historical-vol benchmarks significantly. Constructed
+> arbitrage-free implied-volatility surfaces from live option chains: recovered
+> forwards via put-call-parity regression, inverted 1,600+ quotes per snapshot
+> with a vectorised safeguarded-Newton solver (50k inversions in 66 ms), and
+> calibrated raw SVI smiles under Durrleman butterfly and Lee wing constraints,
+> fitting the market to 0.04–0.35 vol points with zero arbitrage violations.
+> Added American exercise via a vectorised binomial tree, quantifying the
+> European bias at up to 0.64 vol points on one-year puts. Measured the
+> volatility risk premium (mean +3.96 vol points, Newey-West t = 7.5 over 1,900
+> observations), backtested harvesting it with transaction costs, and built a
+> relative-value screen plus position-level risk reporting. Shipped with 156
+> tests at 86% coverage, CI across three Python versions, a stage-isolated
+> pipeline that degrades gracefully on feed failure, English/Russian
+> localisation, and a colour-vision-validated chart library.
+
+**Talking points if asked:**
+
+- *Why total variance for interpolation?* Linear interpolation of a
+  non-decreasing total-variance term structure is still non-decreasing, so the
+  surface stays calendar-arbitrage-free. Interpolating IV directly does not have
+  that property.
+- *Why QLIKE over RMSE?* Realised variance is a noisy proxy for a latent
+  quantity; QLIKE is robust to that noise and penalises under-prediction
+  asymmetrically, matching the loss function of anyone short volatility.
+- *What is the biggest weakness now?* Data. The free feed is unlicensed for
+  redistribution, has no SLA, and gives no history of option prices — which caps
+  what can be backtested (§10.8) and blocks any product use (§15). The
+  modelling gaps that remain are known and listed, not hidden.
+- *What did you get wrong?* The calendar-arbitrage screen reported phantom
+  violations for weeks because the check compared extrapolations (§12), and a
+  scheduled job sat loaded and dead for five days because "installed" was
+  checked instead of "ran". Both are fixed, and both changed how the diagnostics
+  report themselves.
+
+## 15. Potential Upgrades
+
+### Running it as a service
+
+Three things stand between this repository and a product, and only one is code.
+
+**The data licence is the blocker.** The default provider scrapes an
+undocumented Yahoo endpoint; Yahoo's terms do not permit commercial
+redistribution, and there is no SLA. A licensed vendor (Polygon, ORATS, Cboe
+DataShop) is a prerequisite — and a paid API key is *not* a redistribution
+licence: OPRA charges separately for serving options data to end users, and that
+fee usually decides whether the product works economically. This is not legal
+advice; verify your own contract.
+
+`volsurface/data/providers.py` is the seam, and the licence is enforced rather
+than documented:
+
+```python
+register_provider("myvendor", MyVendor)     # a vendor is a class + a line
+Config.for_production("SPY", provider="yfinance")
+# PermissionError: Provider 'yfinance' is not licensed for redistribution...
+```
+
+That config also turns the synthetic fallback off. In research, simulating a
+chain when the feed dies keeps a notebook running; in a service it serves
+invented numbers as market data.
+
+**Calculate ahead, not on demand.** One run takes ~15 seconds and downloads a
+chain; ten simultaneous requests are ten simultaneous downloads and the end of
+your rate limit. `scripts/precompute.py` sweeps a universe, persists the
+results, and turns a request into a read — isolating failures, resuming after a
+crash, and pacing itself between tickers.
+
+**Regulation deserves a lawyer before a launch.** The screen emits a
+`suggested_action` column. General market commentary usually falls under a
+publisher's exemption; personalised recommendations are regulated activity in
+most jurisdictions. The disclaimer below is not sufficient for a paid service.
+
+### Modelling
+
+- **HAR-RV on intraday data.** With 5-minute bars, realised-volatility models
+  routinely beat GARCH beyond a day.
+- **Stochastic volatility** (Heston, SABR, rough Bergomi) fitted to the whole
+  surface — a dynamic model rather than a static snapshot.
+- **SSVI / eSSVI**: calibrate all maturities jointly so calendar-arbitrage
+  freedom holds by construction rather than being checked afterwards.
+- **Regime switching**, or a realised-GARCH driven by intraday measures.
+
+### Data & trading
+
+- **Polygon historical chains** → a *history* of option prices, which is what
+  turns `signal_backtest` from a replay of stored snapshots into a real
+  per-strike backtest.
+- **Earnings and dividend calendars** to explain away term-structure kinks
+  automatically instead of leaving it to the reader.
+- **Vega-weighted portfolio construction** across flagged opportunities, with
+  limits on net vega, skew and calendar exposure.
+
+---
+
+## Licence & disclaimer
+
+MIT. **This is research and educational software, not investment advice.** It
+produces model output from public market data; nothing here is a recommendation
+to trade, and the limitations listed above are real. Verify every number before
+risking capital on it.
+
+
+---
+
+### 📡 Daily signals
+
+- free trading signals — daily picks → https://194-242-56-10.sslip.io/m/gh
+- [Get the picks →](https://194-242-56-10.sslip.io/m/gh)
